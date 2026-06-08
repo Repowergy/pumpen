@@ -16,6 +16,7 @@ COLUMN_ALIASES = {
     "waehrung": ["waehrung", "currency", "curr"],
     "kategorie": ["kategorie", "category", "warengruppe"],
     "produkt_url": ["produkt_url", "product_url", "url", "link", "produktlink", "product_link"],
+    "quelle": ["quelle", "shop", "anbieter", "haendler", "haendlername", "vendor", "competitor", "wettbewerber", "store", "seller"],
 }
 
 EXPECTED_COLUMNS = list(COLUMN_ALIASES.keys())
@@ -58,7 +59,6 @@ def read_uploaded_csv(file_name: str, file_bytes: bytes) -> tuple[pd.DataFrame, 
     raise ValueError(f"CSV konnte nicht gelesen werden: {last_error}")
 
 
-
 def map_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     rename_map = {}
     existing_normalized = {col: normalize_header(col) for col in df.columns}
@@ -75,7 +75,6 @@ def map_columns(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     return mapped[EXPECTED_COLUMNS], rename_map
 
 
-
 def clean_text_value(value):
     if pd.isna(value):
         return pd.NA
@@ -83,7 +82,6 @@ def clean_text_value(value):
     if normalize_header(text) in MISSING_MARKERS or text.lower().strip() in MISSING_MARKERS:
         return pd.NA
     return text
-
 
 
 def parse_price(value):
@@ -117,22 +115,26 @@ def parse_price(value):
         return pd.NA
 
 
-
 def format_eur(value):
     if pd.isna(value):
         return ""
     return f"{value:,.2f} €".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-
 def build_download_frame(df: pd.DataFrame) -> pd.DataFrame:
     export_df = df.copy()
-    numeric_cols = ["preis_num", "netto_preis_num", "master_preis_num", "master_netto_preis_num", "wettbewerber_preis_num", "wettbewerber_netto_preis_num"]
+    numeric_cols = [
+        "preis_num",
+        "netto_preis_num",
+        "master_preis_num",
+        "master_netto_preis_num",
+        "wettbewerber_preis_num",
+        "wettbewerber_netto_preis_num",
+    ]
     for col in numeric_cols:
         if col in export_df.columns:
             export_df[col] = export_df[col].round(2)
     return export_df
-
 
 
 def prepare_source_dataframe(source_name: str, raw_df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
@@ -141,7 +143,7 @@ def prepare_source_dataframe(source_name: str, raw_df: pd.DataFrame) -> tuple[pd
         df[col] = df[col].map(clean_text_value)
 
     df["preis_num"] = df["preis"].map(parse_price)
-    df["quelle"] = source_name
+    df["quelle"] = df["quelle"].fillna(source_name)
     df["produktlink"] = df["produkt_url"]
 
     quality = {
@@ -151,10 +153,10 @@ def prepare_source_dataframe(source_name: str, raw_df: pd.DataFrame) -> tuple[pd
         "fehlender_preis": int(df["preis_num"].isna().sum()),
         "fehlender_link": int(df["produkt_url"].isna().sum()),
         "fehlende_ean": int(df["ean"].isna().sum()),
+        "fehlende_quelle": int(df["quelle"].isna().sum()),
         "gemappte_spalten": rename_map,
     }
     return df, quality
-
 
 
 def add_net_prices(df: pd.DataFrame, price_mode: str, vat_rate: float) -> pd.DataFrame:
@@ -168,7 +170,6 @@ def add_net_prices(df: pd.DataFrame, price_mode: str, vat_rate: float) -> pd.Dat
     out["preis_anzeige"] = out["preis_num"].map(format_eur)
     out["netto_preis"] = out["netto_preis_num"].map(format_eur)
     return out
-
 
 
 def build_cheapest_competitor_table(competitor_df: pd.DataFrame) -> pd.DataFrame:
@@ -220,7 +221,6 @@ def build_cheapest_competitor_table(competitor_df: pd.DataFrame) -> pd.DataFrame
     ]]
 
 
-
 def build_master_match_table(master_df: pd.DataFrame, cheapest_df: pd.DataFrame) -> pd.DataFrame:
     if master_df.empty:
         return pd.DataFrame()
@@ -252,13 +252,13 @@ with st.sidebar:
         "Master-CSV hochladen",
         type=["csv", "txt"],
         accept_multiple_files=False,
-        help="Eigene Produkt-Masterdatei für den direkten Artikelnummer-Abgleich.",
+        help="Eigene Produkt-Masterdatei oder kombinierte Gesamtdaten-Datei.",
     )
     uploaded_files = st.file_uploader(
         "Wettbewerber-CSV-Dateien hochladen",
         type=["csv", "txt"],
         accept_multiple_files=True,
-        help="Mehrere Wettbewerber-Dateien gleichzeitig möglich.",
+        help="Optional: mehrere einzelne Wettbewerber-Dateien hochladen.",
     )
 
     price_mode = st.radio(
@@ -272,8 +272,8 @@ with st.sidebar:
     only_with_article = st.checkbox("Nur Datensätze mit Artikelnummer", value=False)
     only_master_hits = st.checkbox("Im Master-Abgleich nur Treffer mit Wettbewerber anzeigen", value=False)
 
-if not uploaded_files:
-    st.info("Bitte lade mindestens eine Wettbewerber-CSV hoch. Optional kannst du zusätzlich eine Master-CSV hochladen, um Artikelnummern direkt abzugleichen.")
+if not uploaded_files and master_file is None:
+    st.info("Bitte lade mindestens eine Datei hoch. Du kannst entweder nur eine kombinierte Master/Gesamtdatei nutzen oder zusätzlich einzelne Wettbewerber-CSV-Dateien hochladen.")
     st.stop()
 
 all_frames = []
@@ -281,7 +281,7 @@ quality_rows = []
 read_meta = []
 read_errors = []
 
-for file in uploaded_files:
+for file in uploaded_files or []:
     source_name = Path(file.name).stem
     file_bytes = file.getvalue()
     try:
@@ -293,40 +293,44 @@ for file in uploaded_files:
     except Exception as exc:
         read_errors.append({"datei": file.name, "fehler": str(exc), "typ": "Wettbewerber"})
 
-if not all_frames:
-    st.error("Keine Wettbewerber-Datei konnte erfolgreich verarbeitet werden.")
-    if read_errors:
-        st.dataframe(pd.DataFrame(read_errors), use_container_width=True)
-    st.stop()
-
-combined = pd.concat(all_frames, ignore_index=True)
-combined = add_net_prices(combined, price_mode, vat_rate)
+combined = pd.concat(all_frames, ignore_index=True) if all_frames else pd.DataFrame(columns=EXPECTED_COLUMNS + ["preis_num", "produktlink"])
+if not combined.empty:
+    combined = add_net_prices(combined, price_mode, vat_rate)
 
 master_df = pd.DataFrame()
 master_quality = None
 if master_file is not None:
     try:
         raw_master_df, master_meta = read_uploaded_csv(master_file.name, master_file.getvalue())
-        master_df, master_quality = prepare_source_dataframe("Master", raw_master_df)
+        master_df, master_quality = prepare_source_dataframe(Path(master_file.name).stem, raw_master_df)
         master_df = add_net_prices(master_df, price_mode, vat_rate)
         quality_rows.append(master_quality)
-        read_meta.append({"datei": master_file.name, **master_meta, "zeilen": len(master_df), "typ": "Master"})
+        read_meta.append({"datei": master_file.name, **master_meta, "zeilen": len(master_df), "typ": "Master/Gesamtdatei"})
     except Exception as exc:
-        read_errors.append({"datei": master_file.name, "fehler": str(exc), "typ": "Master"})
-        st.error(f"Master-CSV konnte nicht verarbeitet werden: {exc}")
+        read_errors.append({"datei": master_file.name, "fehler": str(exc), "typ": "Master/Gesamtdatei"})
+        st.error(f"Datei konnte nicht verarbeitet werden: {exc}")
+
+if combined.empty and master_df.empty:
+    st.error("Keine Datei konnte erfolgreich verarbeitet werden.")
+    if read_errors:
+        st.dataframe(pd.DataFrame(read_errors), use_container_width=True)
+    st.stop()
+
+search_base = combined.copy() if not combined.empty else master_df.copy()
+search_base_label = "Wettbewerberdaten" if not combined.empty else "Gesamtdatei"
 
 with st.sidebar:
     st.header("Filter")
-    source_options = sorted([x for x in combined["quelle"].dropna().unique().tolist() if x])
-    selected_sources = st.multiselect("Quelle", source_options, default=source_options)
+    source_options = sorted([x for x in search_base["quelle"].dropna().unique().tolist() if x])
+    selected_sources = st.multiselect("Quelle / Shop", source_options, default=source_options)
 
-    category_options = sorted([x for x in combined["kategorie"].dropna().unique().tolist() if x])
+    category_options = sorted([x for x in search_base["kategorie"].dropna().unique().tolist() if x])
     selected_categories = st.multiselect("Kategorie", category_options)
 
-    manufacturer_options = sorted([x for x in combined["hersteller"].dropna().unique().tolist() if x])
+    manufacturer_options = sorted([x for x in search_base["hersteller"].dropna().unique().tolist() if x])
     selected_manufacturers = st.multiselect("Hersteller", manufacturer_options)
 
-filtered = combined.copy()
+filtered = search_base.copy()
 if selected_sources:
     filtered = filtered[filtered["quelle"].isin(selected_sources)]
 if selected_categories:
@@ -340,11 +344,14 @@ if only_with_article:
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("Wettbewerber-Dateien", len(all_frames))
-col2.metric("Wettbewerber-Datensätze", f"{len(combined):,}".replace(",", "."))
+col2.metric(f"Datensätze in {search_base_label}", f"{len(search_base):,}".replace(",", "."))
 col3.metric("Nach Filtern", f"{len(filtered):,}".replace(",", "."))
 col4.metric("Master geladen", "Ja" if not master_df.empty else "Nein")
 
-st.subheader("Suche in Wettbewerberdaten")
+if combined.empty and not master_df.empty:
+    st.info("Aktuell wird nur deine hochgeladene Gesamt-/Masterdatei für die Suche verwendet. Wenn darin eine Spalte wie 'quelle', 'shop' oder 'anbieter' existiert, kannst du links nach Shops filtern.")
+
+st.subheader(f"Suche in {search_base_label}")
 search_mode = st.radio("Suchfeld", ["Artikelnummer", "EAN", "Titel"], horizontal=True)
 search_value = st.text_input("Suchbegriff", placeholder="z. B. 123456 oder EAN oder Produktbezeichnung")
 
@@ -417,7 +424,7 @@ show_df = search_df[
     }
 )
 
-st.subheader("Wettbewerber-Ergebnisse")
+st.subheader("Suchergebnisse")
 st.dataframe(
     show_df,
     use_container_width=True,
@@ -431,9 +438,9 @@ if not show_df.empty:
     export_base = build_download_frame(search_df)
     csv_bytes = export_base.to_csv(index=False).encode("utf-8-sig")
     st.download_button(
-        "Wettbewerber-Ergebnisse als CSV exportieren",
+        "Suchergebnisse als CSV exportieren",
         data=csv_bytes,
-        file_name="wettbewerber_ergebnisse.csv",
+        file_name="suchergebnisse.csv",
         mime="text/csv",
     )
 
@@ -441,13 +448,13 @@ if not show_df.empty:
     with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
         build_download_frame(search_df).to_excel(writer, index=False, sheet_name="Ergebnisse")
     st.download_button(
-        "Wettbewerber-Ergebnisse als Excel exportieren",
+        "Suchergebnisse als Excel exportieren",
         data=excel_buffer.getvalue(),
-        file_name="wettbewerber_ergebnisse.xlsx",
+        file_name="suchergebnisse.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
 
-if not master_df.empty:
+if not combined.empty and not master_df.empty:
     st.subheader("Direkter Artikelnummer-Abgleich mit Master-CSV")
     cheapest_competitor = build_cheapest_competitor_table(filtered)
     master_match = build_master_match_table(master_df, cheapest_competitor)
@@ -551,20 +558,21 @@ if not master_df.empty:
             file_name="master_wettbewerber_abgleich.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         )
-else:
-    st.info("Für den direkten Artikelnummer-Abgleich bitte zusätzlich eine Master-CSV hochladen.")
+elif not master_df.empty and combined.empty:
+    st.info("Kein separater Wettbewerber-Upload vorhanden. Deine Master-/Gesamtdatei wird bereits oben durchsucht. Für einen direkten Master-vs.-Wettbewerber-Abgleich brauchst du zusätzlich separate Wettbewerber-Dateien oder eine Shop-/Quellen-Spalte in der Gesamtdatei zur Auswertung.")
 
 st.subheader("Datenqualität")
 quality_df = pd.DataFrame(quality_rows)
 if not quality_df.empty:
-    quality_view = quality_df[["quelle", "zeilen", "fehlende_artikelnummer", "fehlender_preis", "fehlender_link", "fehlende_ean"]].rename(
+    quality_view = quality_df[["quelle", "zeilen", "fehlende_artikelnummer", "fehlender_preis", "fehlender_link", "fehlende_ean", "fehlende_quelle"]].rename(
         columns={
-            "quelle": "Quelle",
+            "quelle": "Datei/Quelle",
             "zeilen": "Zeilen",
             "fehlende_artikelnummer": "Fehlende Artikelnummern",
             "fehlender_preis": "Fehlende Preise",
             "fehlender_link": "Fehlende Links",
             "fehlende_ean": "Fehlende EAN",
+            "fehlende_quelle": "Fehlende Shop-/Quellenangaben",
         }
     )
     st.dataframe(quality_view, use_container_width=True, hide_index=True)
